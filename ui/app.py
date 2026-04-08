@@ -91,17 +91,17 @@ st.markdown("""
 # ---------------------------------------------------------------------------
 # Cached data loading
 # ---------------------------------------------------------------------------
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_market_snapshot():
     return get_current_market_snapshot()
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_fund_metrics():
     return fetch_all_funds_metrics()
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_nav_for_fund(scheme_code: int):
     return fetch_nav_history(scheme_code)
 
@@ -145,9 +145,26 @@ st.markdown('<p class="sub-header">Mutual Fund Signal, Intelligence & Guidance f
 # ---------------------------------------------------------------------------
 # Load data
 # ---------------------------------------------------------------------------
-with st.spinner("Fetching live market data..."):
-    snapshot = load_market_snapshot()
-    regime = get_regime(snapshot)
+snapshot = None
+regime = None
+_data_error = None
+
+try:
+    with st.spinner("Fetching live market data (may take a moment on first load)..."):
+        snapshot = load_market_snapshot()
+        regime = get_regime(snapshot)
+except Exception as e:
+    _data_error = str(e)
+
+if _data_error or snapshot is None:
+    st.error(
+        "**Could not fetch market data from Yahoo Finance.**\n\n"
+        "This is usually caused by rate-limiting on Streamlit Cloud's shared IPs. "
+        "Please wait a minute and click **Refresh Data** in the sidebar.\n\n"
+        f"Error: `{_data_error or 'Unknown'}`"
+    )
+    st.info("Tip: The Fund Scores and Fund Explorer tabs still work — they use MFAPI (not Yahoo Finance).")
+    st.stop()
 
 # ---------------------------------------------------------------------------
 # Tabs
@@ -799,72 +816,73 @@ with tab_backtest:
     st.markdown("*Compares PE-Signal SIP vs Naive Fixed SIP using historical Nifty data*")
 
     if st.button("Run Backtest", type="primary"):
-        with st.spinner("Running historical backtest (2008-2026)..."):
-            from services.backtester import (
-                fetch_nifty_long_history,
-                approximate_pe_history,
-                get_pe_zone,
-                get_sip_multiplier_simple,
-            )
+        try:
+            with st.spinner("Running historical backtest (2008-2026)..."):
+                from services.backtester import (
+                    fetch_nifty_long_history,
+                    approximate_pe_history,
+                    get_pe_zone,
+                    get_sip_multiplier_simple,
+                )
 
-            nifty_df = fetch_nifty_long_history()
-            pe_series = approximate_pe_history(nifty_df)
+                nifty_df = fetch_nifty_long_history()
+                pe_series = approximate_pe_history(nifty_df)
 
-            monthly = nifty_df.resample("ME").last()
-            monthly_pe = pe_series.resample("ME").last()
+                monthly = nifty_df.resample("ME").last()
+                monthly_pe = pe_series.resample("ME").last()
 
-            start_date = pd.Timestamp("2008-01-01")
-            monthly = monthly[monthly.index >= start_date]
-            monthly_pe = monthly_pe[monthly_pe.index >= start_date]
+                start_date = pd.Timestamp("2008-01-01")
+                monthly = monthly[monthly.index >= start_date]
+                monthly_pe = monthly_pe[monthly_pe.index >= start_date]
 
-            bt_base_sip = 10000
-            naive_units = signal_units = 0
-            naive_invested = signal_invested = 0
-            naive_history = []
-            signal_history = []
+                bt_base_sip = 10000
+                naive_units = signal_units = 0
+                naive_invested = signal_invested = 0
+                naive_history = []
+                signal_history = []
 
-            for date, row in monthly.iterrows():
-                if date not in monthly_pe.index:
-                    continue
-                price = row["Close"]
-                pe = monthly_pe.loc[date]
-                if pd.isna(pe) or pe <= 0 or pd.isna(price) or price <= 0:
-                    continue
+                for date, row in monthly.iterrows():
+                    if date not in monthly_pe.index:
+                        continue
+                    price = row["Close"]
+                    pe = monthly_pe.loc[date]
+                    if pd.isna(pe) or pe <= 0 or pd.isna(price) or price <= 0:
+                        continue
 
-                # Naive
-                naive_units += bt_base_sip / price
-                naive_invested += bt_base_sip
-                naive_history.append({
-                    "date": date, "value": naive_units * price,
-                    "invested": naive_invested
-                })
+                    # Naive
+                    naive_units += bt_base_sip / price
+                    naive_invested += bt_base_sip
+                    naive_history.append({
+                        "date": date, "value": naive_units * price,
+                        "invested": naive_invested
+                    })
 
-                # Signal
-                mult = get_sip_multiplier_simple(pe)
-                sig_sip = bt_base_sip * mult
-                signal_units += sig_sip / price
-                signal_invested += sig_sip
-                signal_history.append({
-                    "date": date, "value": signal_units * price,
-                    "invested": signal_invested, "pe": pe,
-                    "multiplier": mult, "zone": get_pe_zone(pe)
-                })
+                    # Signal
+                    mult = get_sip_multiplier_simple(pe)
+                    sig_sip = bt_base_sip * mult
+                    signal_units += sig_sip / price
+                    signal_invested += sig_sip
+                    signal_history.append({
+                        "date": date, "value": signal_units * price,
+                        "invested": signal_invested, "pe": pe,
+                        "multiplier": mult, "zone": get_pe_zone(pe)
+                    })
 
-            naive_df_bt = pd.DataFrame(naive_history)
-            signal_df_bt = pd.DataFrame(signal_history)
+                naive_df_bt = pd.DataFrame(naive_history)
+                signal_df_bt = pd.DataFrame(signal_history)
 
-            # Scale signal to same total invested
-            total_naive = naive_df_bt["invested"].iloc[-1]
-            total_signal = signal_df_bt["invested"].iloc[-1]
-            scale = total_naive / total_signal if total_signal > 0 else 1
+                # Scale signal to same total invested
+                total_naive = naive_df_bt["invested"].iloc[-1]
+                total_signal = signal_df_bt["invested"].iloc[-1]
+                scale = total_naive / total_signal if total_signal > 0 else 1
 
-            years = len(naive_df_bt) / 12
-            naive_final = naive_df_bt["value"].iloc[-1]
-            signal_final = signal_df_bt["value"].iloc[-1] * scale
+                years = len(naive_df_bt) / 12
+                naive_final = naive_df_bt["value"].iloc[-1]
+                signal_final = signal_df_bt["value"].iloc[-1] * scale
 
-            naive_cagr = (naive_final / total_naive) ** (1/years) - 1
-            signal_cagr = (signal_final / total_naive) ** (1/years) - 1
-            alpha = (signal_cagr - naive_cagr) * 100
+                naive_cagr = (naive_final / total_naive) ** (1/years) - 1
+                signal_cagr = (signal_final / total_naive) ** (1/years) - 1
+                alpha = (signal_cagr - naive_cagr) * 100
 
             # Results
             rc1, rc2, rc3 = st.columns(3)
@@ -946,6 +964,13 @@ with tab_backtest:
             )])
             fig_zone.update_layout(height=350, margin=dict(t=10, b=10, l=10, r=10))
             st.plotly_chart(fig_zone, use_container_width=True)
+
+        except Exception as e:
+            st.error(
+                f"**Backtest failed:** `{e}`\n\n"
+                "This is likely due to Yahoo Finance rate-limiting. "
+                "Please wait a minute and try again."
+            )
     else:
         st.info("Click 'Run Backtest' to validate the PE-Signal strategy against historical data (2008-2026).")
 

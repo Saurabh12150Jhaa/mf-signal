@@ -20,12 +20,11 @@ logger = logging.getLogger(__name__)
 
 
 def fetch_nifty_long_history() -> pd.DataFrame:
-    """Fetch longest available Nifty history."""
-    ticker = yf.Ticker(config.NIFTY_TICKER)
-    df = ticker.history(period="max", auto_adjust=True)
+    """Fetch longest available Nifty history (with retry for rate limits)."""
+    from services.market_data import _yf_fetch_with_retry
+    df = _yf_fetch_with_retry(config.NIFTY_TICKER, period="max")
     if df.empty:
-        raise RuntimeError("Failed to fetch Nifty history")
-    df.index = df.index.tz_localize(None)
+        raise RuntimeError("Failed to fetch Nifty history after retries")
     return df
 
 
