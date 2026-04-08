@@ -817,7 +817,7 @@ with tab_entry:
                         r=[r.valuation_score, r.momentum_score, r.trend_score, r.valuation_score],
                         theta=["Valuation (40%)", "Momentum (30%)", "Trend (30%)", "Valuation (40%)"],
                         fill="toself",
-                        fillcolor=f"{color}30",
+                        fillcolor=f"rgba({int(color[1:3],16)},{int(color[3:5],16)},{int(color[5:7],16)},0.18)",
                         line=dict(color=color, width=2),
                     ))
                     fig_radar.update_layout(
