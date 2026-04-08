@@ -142,11 +142,11 @@ FUND_UNIVERSE = {
         {"code": 118825, "name": "Mirae Asset Large Cap Fund - Direct Plan - Growth", "benchmark": "Nifty 100 TRI"},
         {"code": 120586, "name": "ICICI Prudential Bluechip Fund - Direct Plan - Growth", "benchmark": "Nifty 100 TRI"},
         {"code": 120465, "name": "Axis Bluechip Fund - Direct Plan - Growth", "benchmark": "Nifty 50 TRI"},
-        {"code": 119598, "name": "SBI Blue Chip Fund - Direct Plan - Growth", "benchmark": "S&P BSE 100 TRI"},
+        {"code": 119598, "name": "SBI Large Cap Fund - Direct Plan - Growth", "benchmark": "S&P BSE 100 TRI"},
         {"code": 120152, "name": "Kotak Bluechip Fund - Direct Plan - Growth", "benchmark": "Nifty 100 TRI"},
         {"code": 119018, "name": "HDFC Large Cap Fund - Direct Plan - Growth", "benchmark": "Nifty 100 TRI"},
         {"code": 118269, "name": "Canara Robeco Bluechip Equity Fund - Direct Plan - Growth", "benchmark": "Nifty 100 TRI"},
-        {"code": 120656, "name": "UTI Mastershare Unit Scheme - Direct Plan - Growth", "benchmark": "S&P BSE 100 TRI"},
+        {"code": 120656, "name": "UTI Large Cap Fund - Direct Plan - Growth Option", "benchmark": "S&P BSE 100 TRI"},
     ],
     # Mid Cap
     "mid_cap": [

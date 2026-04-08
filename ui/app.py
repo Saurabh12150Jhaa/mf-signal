@@ -47,9 +47,10 @@ from services.backtester import (
     compute_sip_timing_analysis,
     compute_risk_return_scatter,
 )
+from services.entry_timing import analyze_entry_timing, analyze_all_funds_entry, get_entry_summary
 import config
 
-_APP_VERSION = "3.0"  # bump on each deploy to verify Streamlit Cloud picks it up
+_APP_VERSION = "3.1"
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -184,8 +185,9 @@ if _data_error or snapshot is None:
 # ---------------------------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------------------------
-tab_regime, tab_funds, tab_signals, tab_explorer, tab_verify, tab_backtest = st.tabs([
-    "Market Regime", "Fund Scores", "Signals & Actions", "Fund Explorer", "Data Verification", "Backtest"
+tab_regime, tab_funds, tab_signals, tab_entry, tab_explorer, tab_verify, tab_backtest = st.tabs([
+    "Market Regime", "Fund Scores", "Signals & Actions", "Entry Timing",
+    "Fund Explorer", "Data Verification", "Backtest"
 ])
 
 
@@ -597,7 +599,310 @@ with tab_signals:
     st.dataframe(signals_df, use_container_width=True, hide_index=True)
 
 
-# ===================== TAB 4: FUND EXPLORER =====================
+# ===================== TAB 4: ENTRY TIMING =====================
+with tab_entry:
+    st.header("Entry Timing Dashboard")
+    st.markdown(
+        "*Should you enter this fund today, next week, or skip it? "
+        "Combines NAV technicals, momentum, and relative strength into an Entry Score.*"
+    )
+
+    entry_mode = st.radio("View", ["All Funds Overview", "Single Fund Deep Dive"], horizontal=True, key="entry_mode")
+
+    if entry_mode == "All Funds Overview":
+        if st.button("Analyze All Funds", type="primary", key="entry_all_run"):
+            nav_data = {}
+            total_funds = sum(len(v) for v in config.FUND_UNIVERSE.values())
+            progress = st.progress(0, text="Fetching NAV data for all 32 funds...")
+            done = 0
+
+            for cat, funds in config.FUND_UNIVERSE.items():
+                nav_data[cat] = {}
+                for f in funds:
+                    nav_df = load_nav_for_fund(f["code"])
+                    if not nav_df.empty:
+                        nav_data[cat][f["name"]] = nav_df
+                    done += 1
+                    progress.progress(done / total_funds, text=f"Fetching {f['name'][:30]}...")
+            progress.empty()
+
+            with st.spinner("Computing entry timing signals..."):
+                results = analyze_all_funds_entry(nav_data)
+                summary = get_entry_summary(results)
+
+            if not results:
+                st.error("Could not analyze any funds.")
+            else:
+                # Summary cards
+                s1, s2, s3, s4, s5 = st.columns(5)
+                s1.metric("Total Funds", summary["total"])
+                s2.metric("Strong Buy", summary["strong_buy"], delta=None)
+                s3.metric("Buy", summary["buy"], delta=None)
+                s4.metric("Wait", summary["wait"], delta=None)
+                s5.metric("Avoid", summary["avoid"], delta=None)
+
+                st.markdown(f"**Average Entry Score:** {summary['avg_entry_score']}/100 | "
+                            f"**Best Category for Entry:** {summary['best_category']}")
+                st.divider()
+
+                # Entry signal color map
+                signal_colors = {
+                    "STRONG BUY": "#00c853", "BUY": "#4caf50",
+                    "WAIT": "#ff9800", "AVOID": "#f44336", "NO DATA": "#999",
+                }
+
+                # Group by signal
+                for signal_label in ["STRONG BUY", "BUY", "WAIT", "AVOID"]:
+                    group = [r for r in results if r.entry_signal == signal_label]
+                    if not group:
+                        continue
+                    color = signal_colors.get(signal_label, "#666")
+                    st.subheader(f"{signal_label} ({len(group)} funds)")
+
+                    for r in group:
+                        cat_label = r.category.replace("_", " ").title()
+                        reasons_str = " | ".join(r.reasons[:3])
+                        st.markdown(
+                            f'<div style="background:{color}11; border-left:3px solid {color}; '
+                            f'padding:12px 15px; margin:5px 0; border-radius:5px;">'
+                            f'<div style="display:flex; justify-content:space-between; align-items:center;">'
+                            f'<div><b style="color:{color};">[{r.entry_signal}]</b> '
+                            f'<b>{r.fund_name[:55]}</b> <small style="color:#888;">({cat_label})</small></div>'
+                            f'<div style="text-align:right;"><b style="font-size:1.2em;">'
+                            f'Score: {r.entry_score:.0f}</b>/100</div>'
+                            f'</div>'
+                            f'<div style="display:grid; grid-template-columns: repeat(5, 1fr); gap:6px; margin-top:8px; color:#555; font-size:0.82em;">'
+                            f'<div>NAV: <b>Rs {r.current_nav}</b></div>'
+                            f'<div>vs 200-DMA: <b>{r.pct_vs_200dma:+.1f}%</b></div>'
+                            f'<div>From 52W High: <b>{r.drawdown_from_52w_high:+.1f}%</b></div>'
+                            f'<div>1M: <b>{r.return_1m:+.1f}%</b></div>'
+                            f'<div>1Y: <b>{r.return_1y:+.1f}%</b></div>'
+                            f'</div>'
+                            f'<div style="margin-top:6px; color:#777; font-size:0.78em;">{reasons_str}</div>'
+                            f'</div>',
+                            unsafe_allow_html=True
+                        )
+
+                st.divider()
+
+                # Scatter: Entry Score vs 1Y Return by Category
+                st.subheader("Entry Score vs 1-Year Return")
+                scatter_data = []
+                for r in results:
+                    if r.entry_signal != "NO DATA":
+                        scatter_data.append({
+                            "Fund": r.fund_name[:30],
+                            "Category": r.category.replace("_", " ").title(),
+                            "Entry Score": r.entry_score,
+                            "1Y Return %": r.return_1y,
+                            "Signal": r.entry_signal,
+                        })
+                if scatter_data:
+                    sdf = pd.DataFrame(scatter_data)
+                    fig_entry_scatter = px.scatter(sdf, x="1Y Return %", y="Entry Score",
+                        color="Category", hover_name="Fund",
+                        color_discrete_sequence=px.colors.qualitative.Set2)
+                    fig_entry_scatter.update_traces(marker=dict(size=12))
+                    fig_entry_scatter.add_hline(y=55, line_dash="dot", line_color="green",
+                        annotation_text="BUY threshold", opacity=0.4)
+                    fig_entry_scatter.add_hline(y=40, line_dash="dot", line_color="orange",
+                        annotation_text="WAIT threshold", opacity=0.4)
+                    fig_entry_scatter.update_layout(height=450, margin=dict(t=10, b=10, l=10, r=10))
+                    st.plotly_chart(fig_entry_scatter, use_container_width=True)
+
+                # Full data table
+                st.subheader("Full Entry Timing Data")
+                table_rows = []
+                for r in results:
+                    table_rows.append({
+                        "Fund": r.fund_name[:40],
+                        "Category": r.category.replace("_", " ").title(),
+                        "Signal": r.entry_signal,
+                        "Entry Score": r.entry_score,
+                        "NAV": r.current_nav,
+                        "vs 200-DMA %": r.pct_vs_200dma,
+                        "vs 50-DMA %": r.pct_vs_50dma,
+                        "52W High DD %": r.drawdown_from_52w_high,
+                        "1M Ret %": r.return_1m,
+                        "3M Ret %": r.return_3m,
+                        "1Y Ret %": r.return_1y,
+                        "Peer Rank": r.relative_strength_vs_peers,
+                        "Val Score": r.valuation_score,
+                        "Mom Score": r.momentum_score,
+                        "Trend Score": r.trend_score,
+                    })
+                st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+
+        else:
+            st.info(
+                "Click **Analyze All Funds** to scan all 32 funds and rank them by entry attractiveness.\n\n"
+                "**How Entry Score works:**\n"
+                "- **Valuation (40%):** NAV vs 200-DMA + distance from 52-week high (deeper discount = higher score)\n"
+                "- **Momentum (30%):** Contrarian — recent dips score higher (SIP buying opportunity)\n"
+                "- **Trend (30%):** Long-term health — 1Y return + golden cross + peer ranking\n\n"
+                "**Signals:** STRONG BUY (70+) | BUY (55-70) | WAIT (40-55) | AVOID (<40)"
+            )
+
+    else:  # Single Fund Deep Dive
+        all_funds_list = []
+        for cat, funds in config.FUND_UNIVERSE.items():
+            for f in funds:
+                all_funds_list.append({
+                    "name": f["name"], "code": f["code"], "category": cat,
+                    "label": f"{f['name']}  ({cat.replace('_',' ').title()})"
+                })
+
+        sel_label = st.selectbox("Select Fund", [f["label"] for f in all_funds_list], key="entry_fund_sel")
+        sel_fund = next(f for f in all_funds_list if f["label"] == sel_label)
+
+        if st.button("Analyze Entry Timing", type="primary", key="entry_single_run"):
+            with st.spinner(f"Analyzing {sel_fund['name'][:40]}..."):
+                nav_df = load_nav_for_fund(sel_fund["code"])
+
+                # Also get peer data for relative strength
+                peer_1y = {}
+                for pf in config.FUND_UNIVERSE.get(sel_fund["category"], []):
+                    pnav = load_nav_for_fund(pf["code"])
+                    if not pnav.empty and len(pnav) >= 252:
+                        peer_1y[pf["name"]] = (pnav["nav"].iloc[-1] / pnav["nav"].iloc[-252] - 1) * 100
+
+                peer_series = pd.Series(peer_1y) if peer_1y else None
+                r = analyze_entry_timing(nav_df, sel_fund["name"], sel_fund["code"],
+                                          sel_fund["category"], peer_series)
+
+            if r.entry_signal == "NO DATA":
+                st.error("Could not fetch NAV data for this fund.")
+            else:
+                # Signal banner
+                signal_colors = {"STRONG BUY": "#00c853", "BUY": "#4caf50",
+                                 "WAIT": "#ff9800", "AVOID": "#f44336"}
+                color = signal_colors.get(r.entry_signal, "#666")
+
+                st.markdown(
+                    f'<div style="background:{color}15; border:2px solid {color}; '
+                    f'padding:20px; border-radius:10px; text-align:center; margin-bottom:20px;">'
+                    f'<h2 style="color:{color}; margin:0;">{r.entry_signal}</h2>'
+                    f'<p style="font-size:1.3em; margin:5px 0;">Entry Score: <b>{r.entry_score:.0f}</b> / 100</p>'
+                    f'<p style="color:#666;">{r.fund_name}</p>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+
+                # Key metrics
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Current NAV", f"Rs {r.current_nav}", f"as of {r.nav_date}")
+                m2.metric("vs 200-DMA", f"{r.pct_vs_200dma:+.1f}%",
+                          "Below (good)" if r.pct_vs_200dma < 0 else "Above")
+                m3.metric("From 52W High", f"{r.drawdown_from_52w_high:+.1f}%",
+                          f"High: Rs {r.high_52w}")
+                m4.metric("Peer Rank", f"{r.relative_strength_vs_peers:.0f}th pctl",
+                          "Top quartile" if r.relative_strength_vs_peers > 75 else (
+                              "Bottom quartile" if r.relative_strength_vs_peers < 25 else ""))
+
+                m5, m6, m7, m8 = st.columns(4)
+                m5.metric("1-Month", f"{r.return_1m:+.1f}%")
+                m6.metric("3-Month", f"{r.return_3m:+.1f}%")
+                m7.metric("6-Month", f"{r.return_6m:+.1f}%")
+                m8.metric("1-Year", f"{r.return_1y:+.1f}%")
+
+                st.divider()
+
+                # Score breakdown
+                st.subheader("Score Breakdown")
+                score_col1, score_col2 = st.columns([1, 1])
+
+                with score_col1:
+                    # Radar chart
+                    fig_radar = go.Figure(data=go.Scatterpolar(
+                        r=[r.valuation_score, r.momentum_score, r.trend_score, r.valuation_score],
+                        theta=["Valuation (40%)", "Momentum (30%)", "Trend (30%)", "Valuation (40%)"],
+                        fill="toself",
+                        fillcolor=f"{color}30",
+                        line=dict(color=color, width=2),
+                    ))
+                    fig_radar.update_layout(
+                        polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
+                        height=350, margin=dict(t=20, b=20, l=60, r=60), showlegend=False)
+                    st.plotly_chart(fig_radar, use_container_width=True)
+
+                with score_col2:
+                    st.markdown("**Sub-Score Details:**")
+                    for label, score, desc in [
+                        ("Valuation", r.valuation_score,
+                         f"NAV is {r.pct_vs_200dma:+.1f}% vs 200-DMA, {r.drawdown_from_52w_high:+.1f}% from peak"),
+                        ("Momentum", r.momentum_score,
+                         f"1M: {r.return_1m:+.1f}%, 3M: {r.return_3m:+.1f}% (contrarian: dips score higher)"),
+                        ("Trend", r.trend_score,
+                         f"1Y: {r.return_1y:+.1f}%, Peer rank: {r.relative_strength_vs_peers:.0f}th pctl"),
+                    ]:
+                        bar_color = "#00c853" if score >= 60 else ("#ff9800" if score >= 40 else "#f44336")
+                        st.markdown(
+                            f'<div style="margin:8px 0;">'
+                            f'<b>{label}:</b> {score:.0f}/100<br>'
+                            f'<div style="background:#e0e0e0; border-radius:4px; height:12px; width:100%;">'
+                            f'<div style="background:{bar_color}; border-radius:4px; height:12px; width:{score}%;"></div>'
+                            f'</div>'
+                            f'<small style="color:#777;">{desc}</small>'
+                            f'</div>',
+                            unsafe_allow_html=True
+                        )
+
+                st.divider()
+
+                # Reasoning
+                st.subheader("Analysis")
+                for reason in r.reasons:
+                    st.markdown(f"- {reason}")
+
+                # NAV chart with DMAs
+                if not nav_df.empty and len(nav_df) > 200:
+                    st.subheader("NAV with Moving Averages")
+                    chart_df = nav_df.copy()
+                    chart_df["50-DMA"] = chart_df["nav"].rolling(50).mean()
+                    chart_df["200-DMA"] = chart_df["nav"].rolling(200).mean()
+                    # Show last 2 years
+                    chart_df = chart_df.iloc[-504:]
+
+                    fig_nav_entry = go.Figure()
+                    fig_nav_entry.add_trace(go.Scatter(x=chart_df.index, y=chart_df["nav"],
+                        name="NAV", line=dict(color="#1a73e8", width=2)))
+                    fig_nav_entry.add_trace(go.Scatter(x=chart_df.index, y=chart_df["50-DMA"],
+                        name="50-DMA", line=dict(color="#ff9800", width=1.5, dash="dash")))
+                    fig_nav_entry.add_trace(go.Scatter(x=chart_df.index, y=chart_df["200-DMA"],
+                        name="200-DMA", line=dict(color="#f44336", width=1.5, dash="dot")))
+                    fig_nav_entry.update_layout(height=400, margin=dict(t=10, b=10, l=10, r=10),
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                        hovermode="x unified")
+                    st.plotly_chart(fig_nav_entry, use_container_width=True)
+
+                # Action recommendation
+                st.subheader("What Should You Do?")
+                if r.entry_signal == "STRONG BUY":
+                    st.success(
+                        "**STRONG BUY** — This fund is at an attractive entry point. "
+                        "Consider starting or boosting your SIP, or deploying lump sum if available. "
+                        "The combination of discounted NAV, recent correction, and healthy long-term trend "
+                        "makes this a high-conviction entry."
+                    )
+                elif r.entry_signal == "BUY":
+                    st.success(
+                        "**BUY** — Good entry conditions. Continue or start SIP at normal amounts. "
+                        "The fund shows reasonable valuation and acceptable momentum."
+                    )
+                elif r.entry_signal == "WAIT":
+                    st.warning(
+                        "**WAIT** — Conditions are neutral. If you already have SIP running, continue as normal. "
+                        "For new entry, consider waiting for a dip or spreading entry over 2-3 months via STP."
+                    )
+                else:
+                    st.error(
+                        "**AVOID** — Entry conditions are unfavorable right now. The fund may be overheated "
+                        "or underperforming peers. Look at alternatives in the same category, or wait for "
+                        "better conditions. If you hold this fund, don't panic-sell — just pause fresh investment."
+                    )
+
+
+# ===================== TAB 5: FUND EXPLORER =====================
 with tab_explorer:
     st.header("Fund Explorer")
     st.markdown("*Explore individual fund NAV history and performance*")
@@ -717,7 +1022,7 @@ with tab_explorer:
                 st.plotly_chart(fig_dd, use_container_width=True)
 
 
-# ===================== TAB 5: DATA VERIFICATION =====================
+# ===================== TAB 6: DATA VERIFICATION =====================
 with tab_verify:
     st.header("Data Verification")
     st.markdown("*Validates that all data used for calculations is correct and fresh*")
@@ -825,7 +1130,7 @@ with tab_verify:
         st.info("Click 'Run Verification Checks' to validate all data sources, ranges, freshness, and scheme codes.")
 
 
-# ===================== TAB 6: BACKTEST =====================
+# ===================== TAB 7: BACKTEST =====================
 with tab_backtest:
     st.header("Strategy Backtest & Analysis")
 
