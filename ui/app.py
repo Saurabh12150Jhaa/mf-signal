@@ -39,10 +39,17 @@ from services.backtester import (
     approximate_pe_history,
     get_pe_zone,
     get_sip_multiplier_simple,
+    backtest_fund_sip,
+    backtest_category_comparison,
+    backtest_portfolio,
+    compute_rolling_returns_matrix,
+    compute_drawdown_recovery,
+    compute_sip_timing_analysis,
+    compute_risk_return_scatter,
 )
 import config
 
-_APP_VERSION = "2.1"  # bump on each deploy to verify Streamlit Cloud picks it up
+_APP_VERSION = "3.0"  # bump on each deploy to verify Streamlit Cloud picks it up
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -820,160 +827,650 @@ with tab_verify:
 
 # ===================== TAB 6: BACKTEST =====================
 with tab_backtest:
-    st.header("Strategy Backtest")
-    st.markdown("*Compares PE-Signal SIP vs Naive Fixed SIP using historical Nifty data*")
+    st.header("Strategy Backtest & Analysis")
 
-    if st.button("Run Backtest", type="primary"):
-        try:
-            with st.spinner("Running historical backtest (2008-2026)..."):
-                nifty_df = fetch_nifty_long_history()
-                pe_series = approximate_pe_history(nifty_df)
+    bt_mode = st.radio(
+        "Backtest Mode",
+        ["PE-Signal Strategy (Nifty)", "Individual Fund SIP", "Category Comparison",
+         "Custom Portfolio", "Analysis Tools"],
+        horizontal=True,
+    )
 
-                monthly = nifty_df.resample("ME").last()
-                monthly_pe = pe_series.resample("ME").last()
+    bt_sip = st.sidebar.number_input("Backtest SIP (Rs)", value=10000, step=1000,
+                                      min_value=500, key="bt_sip")
 
-                start_date = pd.Timestamp("2008-01-01")
-                monthly = monthly[monthly.index >= start_date]
-                monthly_pe = monthly_pe[monthly_pe.index >= start_date]
+    # ── Helper: build fund list ──
+    def _build_fund_list():
+        funds = []
+        for cat, flist in config.FUND_UNIVERSE.items():
+            for f in flist:
+                funds.append({"name": f["name"], "code": f["code"],
+                              "category": cat, "label": f"{f['name']}  ({cat.replace('_',' ').title()})"})
+        return funds
+    _all_funds = _build_fund_list()
 
-                bt_base_sip = 10000
-                naive_units = signal_units = 0
-                naive_invested = signal_invested = 0
-                naive_history = []
-                signal_history = []
+    # ================================================================
+    # MODE 1: PE-Signal Strategy (Nifty) — existing behaviour
+    # ================================================================
+    if bt_mode == "PE-Signal Strategy (Nifty)":
+        st.markdown("*Compares PE-based SIP modulation vs naive fixed SIP on Nifty 50 index (2008-present)*")
 
-                for date, row in monthly.iterrows():
-                    if date not in monthly_pe.index:
-                        continue
-                    price = row["Close"]
-                    pe = monthly_pe.loc[date]
-                    if pd.isna(pe) or pe <= 0 or pd.isna(price) or price <= 0:
-                        continue
+        if st.button("Run Nifty PE-Signal Backtest", type="primary", key="bt_nifty"):
+            try:
+                with st.spinner("Fetching Nifty history & computing PE..."):
+                    nifty_df = fetch_nifty_long_history()
+                    pe_series = approximate_pe_history(nifty_df)
 
-                    # Naive
-                    naive_units += bt_base_sip / price
-                    naive_invested += bt_base_sip
-                    naive_history.append({
-                        "date": date, "value": naive_units * price,
-                        "invested": naive_invested
-                    })
+                    monthly = nifty_df.resample("ME").last()
+                    monthly_pe = pe_series.resample("ME").last()
+                    start_date = pd.Timestamp("2008-01-01")
+                    monthly = monthly[monthly.index >= start_date]
+                    monthly_pe = monthly_pe[monthly_pe.index >= start_date]
 
-                    # Signal
-                    mult = get_sip_multiplier_simple(pe)
-                    sig_sip = bt_base_sip * mult
-                    signal_units += sig_sip / price
-                    signal_invested += sig_sip
-                    signal_history.append({
-                        "date": date, "value": signal_units * price,
-                        "invested": signal_invested, "pe": pe,
-                        "multiplier": mult, "zone": get_pe_zone(pe)
-                    })
+                    naive_units = signal_units = 0
+                    naive_invested = signal_invested = 0
+                    naive_history, signal_history = [], []
 
-                naive_df_bt = pd.DataFrame(naive_history)
-                signal_df_bt = pd.DataFrame(signal_history)
+                    for date, row in monthly.iterrows():
+                        if date not in monthly_pe.index:
+                            continue
+                        price = row["Close"]
+                        pe = monthly_pe.loc[date]
+                        if pd.isna(pe) or pe <= 0 or pd.isna(price) or price <= 0:
+                            continue
+                        naive_units += bt_sip / price
+                        naive_invested += bt_sip
+                        naive_history.append({"date": date, "value": naive_units * price,
+                                              "invested": naive_invested})
+                        mult = get_sip_multiplier_simple(pe)
+                        sig_sip = bt_sip * mult
+                        signal_units += sig_sip / price
+                        signal_invested += sig_sip
+                        signal_history.append({"date": date, "value": signal_units * price,
+                                               "invested": signal_invested, "pe": pe,
+                                               "multiplier": mult, "zone": get_pe_zone(pe)})
 
-                # Scale signal to same total invested
-                total_naive = naive_df_bt["invested"].iloc[-1]
-                total_signal = signal_df_bt["invested"].iloc[-1]
-                scale = total_naive / total_signal if total_signal > 0 else 1
+                    naive_df_bt = pd.DataFrame(naive_history)
+                    signal_df_bt = pd.DataFrame(signal_history)
+                    total_naive = naive_df_bt["invested"].iloc[-1]
+                    total_signal = signal_df_bt["invested"].iloc[-1]
+                    scale = total_naive / total_signal if total_signal > 0 else 1
+                    years = len(naive_df_bt) / 12
+                    naive_final = naive_df_bt["value"].iloc[-1]
+                    signal_final = signal_df_bt["value"].iloc[-1] * scale
+                    naive_cagr = (naive_final / total_naive) ** (1/years) - 1
+                    signal_cagr = (signal_final / total_naive) ** (1/years) - 1
+                    alpha = (signal_cagr - naive_cagr) * 100
 
-                years = len(naive_df_bt) / 12
-                naive_final = naive_df_bt["value"].iloc[-1]
-                signal_final = signal_df_bt["value"].iloc[-1] * scale
+                rc1, rc2, rc3 = st.columns(3)
+                rc1.metric("Naive SIP CAGR", f"{naive_cagr*100:.2f}%")
+                rc2.metric("PE-Signal SIP CAGR", f"{signal_cagr*100:.2f}%", f"+{alpha:.2f}% alpha")
+                rc3.metric("Period", f"{years:.1f} years")
+                vc1, vc2 = st.columns(2)
+                vc1.metric("Naive Final Value", f"Rs {naive_final:,.0f}", f"on Rs {total_naive:,.0f} invested")
+                vc2.metric("Signal Final Value", f"Rs {signal_final:,.0f}", f"on Rs {total_naive:,.0f} invested")
+                st.divider()
 
-                naive_cagr = (naive_final / total_naive) ** (1/years) - 1
-                signal_cagr = (signal_final / total_naive) ** (1/years) - 1
-                alpha = (signal_cagr - naive_cagr) * 100
+                fig_bt = go.Figure()
+                fig_bt.add_trace(go.Scatter(x=naive_df_bt["date"], y=naive_df_bt["value"],
+                    name="Naive Fixed SIP", line=dict(color="#999", width=2)))
+                fig_bt.add_trace(go.Scatter(x=signal_df_bt["date"], y=signal_df_bt["value"] * scale,
+                    name="PE-Signal SIP", line=dict(color="#1a73e8", width=2)))
+                fig_bt.add_trace(go.Scatter(x=naive_df_bt["date"], y=naive_df_bt["invested"],
+                    name="Amount Invested", line=dict(color="#ccc", width=1, dash="dot")))
+                fig_bt.update_layout(title="Portfolio Value Over Time", height=450,
+                    margin=dict(t=40, b=10, l=10, r=10), xaxis_title="", yaxis_title="Value (Rs)",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                    hovermode="x unified")
+                st.plotly_chart(fig_bt, use_container_width=True)
 
-            # Results
-            rc1, rc2, rc3 = st.columns(3)
-            rc1.metric("Naive SIP CAGR", f"{naive_cagr*100:.2f}%")
-            rc2.metric("PE-Signal SIP CAGR", f"{signal_cagr*100:.2f}%", f"+{alpha:.2f}% alpha")
-            rc3.metric("Period", f"{years:.1f} years")
+                # PE + Multiplier chart
+                st.subheader("PE Zones & SIP Multiplier Over Time")
+                fig_pe_bt = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                    row_heights=[0.6, 0.4], subplot_titles=["Nifty PE Ratio", "SIP Multiplier"])
+                fig_pe_bt.add_trace(go.Scatter(x=signal_df_bt["date"], y=signal_df_bt["pe"],
+                    name="PE", line=dict(color="#7c4dff", width=2)), row=1, col=1)
+                for pe_val, label, color in [(15, "Cheap", "#4caf50"), (22, "Expensive", "#f44336"),
+                                              (25, "Bubble", "#d32f2f")]:
+                    fig_pe_bt.add_hline(y=pe_val, line_dash="dot", line_color=color, opacity=0.4, row=1, col=1)
+                zone_colors = {"DEEP_VALUE": "#1b5e20", "UNDERVALUED": "#4caf50",
+                    "FAIR_LOWER": "#8bc34a", "FAIR_UPPER": "#ff9800",
+                    "EXPENSIVE": "#ff5722", "BUBBLE": "#f44336"}
+                mult_colors = [zone_colors.get(z, "#999") for z in signal_df_bt["zone"]]
+                fig_pe_bt.add_trace(go.Bar(x=signal_df_bt["date"], y=signal_df_bt["multiplier"],
+                    name="Multiplier", marker_color=mult_colors), row=2, col=1)
+                fig_pe_bt.add_hline(y=1.0, line_dash="dash", line_color="gray", row=2, col=1)
+                fig_pe_bt.update_layout(height=500, margin=dict(t=40, b=10, l=10, r=10), showlegend=False)
+                st.plotly_chart(fig_pe_bt, use_container_width=True)
 
-            vc1, vc2 = st.columns(2)
-            vc1.metric("Naive Final Value", f"Rs {naive_final:,.0f}", f"on Rs {total_naive:,.0f} invested")
-            vc2.metric("Signal Final Value", f"Rs {signal_final:,.0f}", f"on Rs {total_naive:,.0f} invested")
+                st.subheader("Time Spent in Each PE Zone")
+                zone_counts = signal_df_bt["zone"].value_counts()
+                fig_zone = go.Figure(data=[go.Pie(
+                    labels=[config.PE_BANDS.get(z, {}).get("label", z) for z in zone_counts.index],
+                    values=zone_counts.values,
+                    marker_colors=[zone_colors.get(z, "#999") for z in zone_counts.index],
+                    hole=0.4, textinfo="label+percent")])
+                fig_zone.update_layout(height=350, margin=dict(t=10, b=10, l=10, r=10))
+                st.plotly_chart(fig_zone, use_container_width=True)
 
-            st.divider()
+            except Exception as e:
+                st.error(f"**Backtest failed:** `{e}`\n\nThis is likely due to Yahoo Finance rate-limiting. Please wait a minute and try again.")
 
-            # Portfolio value chart
-            fig_bt = go.Figure()
-            fig_bt.add_trace(go.Scatter(
-                x=naive_df_bt["date"], y=naive_df_bt["value"],
-                name="Naive Fixed SIP", line=dict(color="#999", width=2)
-            ))
-            fig_bt.add_trace(go.Scatter(
-                x=signal_df_bt["date"], y=signal_df_bt["value"] * scale,
-                name="PE-Signal SIP", line=dict(color="#1a73e8", width=2)
-            ))
-            fig_bt.add_trace(go.Scatter(
-                x=naive_df_bt["date"], y=naive_df_bt["invested"],
-                name="Amount Invested", line=dict(color="#ccc", width=1, dash="dot")
-            ))
-            fig_bt.update_layout(
-                title="Portfolio Value Over Time",
-                height=450, margin=dict(t=40, b=10, l=10, r=10),
-                xaxis_title="", yaxis_title="Value (Rs)",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                hovermode="x unified"
-            )
-            st.plotly_chart(fig_bt, use_container_width=True)
+    # ================================================================
+    # MODE 2: Individual Fund SIP Backtest
+    # ================================================================
+    elif bt_mode == "Individual Fund SIP":
+        st.markdown("*Backtest a monthly SIP on any individual mutual fund using actual NAV history from MFAPI*")
 
-            # PE history with zones
-            st.subheader("PE Zones & SIP Multiplier Over Time")
-            fig_pe_bt = make_subplots(rows=2, cols=1, shared_xaxes=True,
-                                      row_heights=[0.6, 0.4],
-                                      subplot_titles=["Nifty PE Ratio", "SIP Multiplier"])
+        sel_fund_label = st.selectbox("Select Fund", [f["label"] for f in _all_funds], key="bt_fund_sel")
+        sel_fund = next(f for f in _all_funds if f["label"] == sel_fund_label)
 
-            fig_pe_bt.add_trace(go.Scatter(
-                x=signal_df_bt["date"], y=signal_df_bt["pe"],
-                name="PE", line=dict(color="#7c4dff", width=2)
-            ), row=1, col=1)
+        bt_period = st.selectbox("SIP Period", ["Max Available", "10 Years", "5 Years", "3 Years", "1 Year"],
+                                  key="bt_period")
+        period_map = {"Max Available": None, "10 Years": 10, "5 Years": 5, "3 Years": 3, "1 Year": 1}
 
-            for pe_val, label, color in [(15, "Cheap", "#4caf50"), (22, "Expensive", "#f44336"),
-                                          (25, "Bubble", "#d32f2f")]:
-                fig_pe_bt.add_hline(y=pe_val, line_dash="dot", line_color=color,
-                                    opacity=0.4, row=1, col=1)
+        if st.button("Run Fund SIP Backtest", type="primary", key="bt_fund_run"):
+            with st.spinner(f"Fetching NAV history for {sel_fund['name'][:40]}..."):
+                nav_df = load_nav_for_fund(sel_fund["code"])
 
-            zone_colors = {"DEEP_VALUE": "#1b5e20", "UNDERVALUED": "#4caf50",
-                          "FAIR_LOWER": "#8bc34a", "FAIR_UPPER": "#ff9800",
-                          "EXPENSIVE": "#ff5722", "BUBBLE": "#f44336"}
-            mult_colors = [zone_colors.get(z, "#999") for z in signal_df_bt["zone"]]
+            if nav_df.empty:
+                st.error("Could not fetch NAV data for this fund.")
+            else:
+                result = backtest_fund_sip(nav_df, bt_sip, period_map[bt_period])
+                if "error" in result:
+                    st.warning(result["error"])
+                else:
+                    st.success(f"SIP Backtest: {sel_fund['name'][:50]}")
 
-            fig_pe_bt.add_trace(go.Bar(
-                x=signal_df_bt["date"], y=signal_df_bt["multiplier"],
-                name="Multiplier", marker_color=mult_colors
-            ), row=2, col=1)
-            fig_pe_bt.add_hline(y=1.0, line_dash="dash", line_color="gray", row=2, col=1)
+                    # Key metrics
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Total Invested", f"Rs {result['total_invested']:,.0f}")
+                    m2.metric("Current Value", f"Rs {result['final_value']:,.0f}")
+                    m3.metric("XIRR (CAGR)", f"{result['xirr_approx']}%")
+                    m4.metric("Absolute Return", f"{result['absolute_return_pct']}%")
 
-            fig_pe_bt.update_layout(
-                height=500, margin=dict(t=40, b=10, l=10, r=10),
-                showlegend=False
-            )
-            st.plotly_chart(fig_pe_bt, use_container_width=True)
+                    m5, m6, m7, m8 = st.columns(4)
+                    m5.metric("Max Drawdown", f"{result['max_drawdown_pct']}%")
+                    m6.metric("Rupee Cost Avg NAV", f"Rs {result['rupee_cost_avg_nav']}")
+                    m7.metric("Current NAV", f"Rs {result['current_nav']}")
+                    m8.metric("SIP Duration", f"{result['months']} months ({result['years']}y)")
 
-            # Zone distribution
-            st.subheader("Time Spent in Each PE Zone")
-            zone_counts = signal_df_bt["zone"].value_counts()
-            fig_zone = go.Figure(data=[go.Pie(
-                labels=[config.PE_BANDS.get(z, {}).get("label", z) for z in zone_counts.index],
-                values=zone_counts.values,
-                marker_colors=[zone_colors.get(z, "#999") for z in zone_counts.index],
-                hole=0.4,
-                textinfo="label+percent"
-            )])
-            fig_zone.update_layout(height=350, margin=dict(t=10, b=10, l=10, r=10))
-            st.plotly_chart(fig_zone, use_container_width=True)
+                    st.divider()
 
-        except Exception as e:
-            st.error(
-                f"**Backtest failed:** `{e}`\n\n"
-                "This is likely due to Yahoo Finance rate-limiting. "
-                "Please wait a minute and try again."
-            )
-    else:
-        st.info("Click 'Run Backtest' to validate the PE-Signal strategy against historical data (2008-2026).")
+                    # Wealth growth chart
+                    hist = result["history"]
+                    fig_wealth = go.Figure()
+                    fig_wealth.add_trace(go.Scatter(x=hist["date"], y=hist["value"],
+                        name="Portfolio Value", line=dict(color="#1a73e8", width=2),
+                        fill="tonexty" if False else None))
+                    fig_wealth.add_trace(go.Scatter(x=hist["date"], y=hist["invested"],
+                        name="Amount Invested", line=dict(color="#ccc", width=1.5, dash="dash")))
+                    fig_wealth.update_layout(title="SIP Wealth Growth", height=400,
+                        margin=dict(t=40, b=10, l=10, r=10),
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                        hovermode="x unified")
+                    st.plotly_chart(fig_wealth, use_container_width=True)
+
+                    # Units accumulation
+                    col_a, col_b = st.columns(2)
+                    with col_a:
+                        st.subheader("Units Accumulated")
+                        fig_units = go.Figure()
+                        fig_units.add_trace(go.Scatter(x=hist["date"], y=hist["total_units"],
+                            name="Total Units", fill="tozeroy",
+                            fillcolor="rgba(76, 175, 80, 0.15)", line=dict(color="#4caf50", width=2)))
+                        fig_units.update_layout(height=300, margin=dict(t=10, b=10, l=10, r=10))
+                        st.plotly_chart(fig_units, use_container_width=True)
+
+                    with col_b:
+                        st.subheader("NAV History During SIP")
+                        fig_nav_bt = go.Figure()
+                        fig_nav_bt.add_trace(go.Scatter(x=hist["date"], y=hist["nav"],
+                            name="NAV", line=dict(color="#7c4dff", width=2)))
+                        fig_nav_bt.add_hline(y=result["rupee_cost_avg_nav"], line_dash="dash",
+                            line_color="#ff9800", annotation_text="Avg Cost")
+                        fig_nav_bt.update_layout(height=300, margin=dict(t=10, b=10, l=10, r=10))
+                        st.plotly_chart(fig_nav_bt, use_container_width=True)
+
+                    # Drawdown chart
+                    st.subheader("Portfolio Drawdown")
+                    fig_dd = go.Figure()
+                    fig_dd.add_trace(go.Scatter(x=hist["date"], y=hist["drawdown"],
+                        fill="tozeroy", fillcolor="rgba(244, 67, 54, 0.15)",
+                        line=dict(color="#f44336", width=1), name="Drawdown %"))
+                    fig_dd.update_layout(height=250, margin=dict(t=10, b=10, l=10, r=10))
+                    st.plotly_chart(fig_dd, use_container_width=True)
+
+                    # Rupee cost averaging insight
+                    st.subheader("Rupee Cost Averaging Insight")
+                    st.markdown(
+                        f"Your average purchase NAV via SIP: **Rs {result['rupee_cost_avg_nav']}** vs "
+                        f"Average market NAV: **Rs {result['avg_nav']}** — "
+                        f"SIP bought more units when NAV was low, reducing your effective cost by "
+                        f"**Rs {max(0, result['avg_nav'] - result['rupee_cost_avg_nav']):.2f}** per unit."
+                    )
+
+    # ================================================================
+    # MODE 3: Category Comparison
+    # ================================================================
+    elif bt_mode == "Category Comparison":
+        st.markdown("*Compare SIP returns across fund categories — Large Cap vs Mid Cap vs Small Cap etc.*")
+
+        available_cats = list(config.FUND_UNIVERSE.keys())
+        cat_labels = {c: c.replace("_", " ").title() for c in available_cats}
+        selected_cats = st.multiselect("Select Categories to Compare",
+            available_cats, default=["large_cap", "mid_cap", "small_cap", "flexi_cap"],
+            format_func=lambda x: cat_labels.get(x, x), key="bt_cat_sel")
+
+        bt_cat_period = st.selectbox("SIP Period", ["Max Available", "5 Years", "3 Years"],
+                                      key="bt_cat_period")
+        cat_period_map = {"Max Available": None, "5 Years": 5, "3 Years": 3}
+
+        if st.button("Run Category Comparison", type="primary", key="bt_cat_run"):
+            if len(selected_cats) < 2:
+                st.warning("Select at least 2 categories to compare.")
+            else:
+                nav_data = {}
+                progress = st.progress(0, text="Fetching NAV data...")
+                total_funds = sum(len(config.FUND_UNIVERSE[c]) for c in selected_cats)
+                fetched = 0
+
+                for cat in selected_cats:
+                    nav_data[cat] = {}
+                    for f in config.FUND_UNIVERSE[cat]:
+                        nav_df = load_nav_for_fund(f["code"])
+                        if not nav_df.empty:
+                            nav_data[cat][f["name"]] = nav_df
+                        fetched += 1
+                        progress.progress(fetched / total_funds, text=f"Fetching {f['name'][:30]}...")
+
+                progress.empty()
+
+                with st.spinner("Computing backtest results..."):
+                    comp = backtest_category_comparison(nav_data, bt_sip, cat_period_map[bt_cat_period])
+
+                cat_res = comp["category_results"]
+                if not cat_res:
+                    st.error("No valid data for comparison.")
+                else:
+                    # Category summary cards
+                    st.subheader("Category Average XIRR")
+                    cols = st.columns(len(cat_res))
+                    sorted_cats = sorted(cat_res.items(), key=lambda x: x[1]["avg_xirr"], reverse=True)
+                    for i, (cat, res) in enumerate(sorted_cats):
+                        cat_label = cat.replace("_", " ").title()
+                        color = "#00c853" if res["avg_xirr"] >= 12 else ("#ff9800" if res["avg_xirr"] >= 8 else "#f44336")
+                        cols[i].markdown(
+                            f'<div style="background:{color}11; border-left:3px solid {color}; padding:12px; border-radius:5px; text-align:center;">'
+                            f'<b>{cat_label}</b><br>'
+                            f'<span style="font-size:1.5em; color:{color};">{res["avg_xirr"]}%</span><br>'
+                            f'<small>Avg Max DD: {res["avg_max_drawdown"]:.1f}%</small><br>'
+                            f'<small>Best: {res["best_fund"][:25]} ({res["best_xirr"]}%)</small>'
+                            f'</div>', unsafe_allow_html=True)
+
+                    st.divider()
+
+                    # Bar chart comparison
+                    st.subheader("Fund-wise XIRR Comparison")
+                    comp_df = comp["comparison_df"]
+                    if not comp_df.empty:
+                        fig_comp = px.bar(comp_df, x="XIRR %", y="Fund", color="Category",
+                            orientation="h", color_discrete_sequence=px.colors.qualitative.Set2)
+                        fig_comp.update_layout(height=max(400, len(comp_df) * 30),
+                            margin=dict(t=10, b=10, l=10, r=10),
+                            yaxis=dict(autorange="reversed"))
+                        st.plotly_chart(fig_comp, use_container_width=True)
+
+                    # Risk-return scatter
+                    st.subheader("Risk vs Return (XIRR vs Max Drawdown)")
+                    all_fund_results = []
+                    for cat, res in cat_res.items():
+                        for fr in res["fund_results"]:
+                            fr["fund_name"] = fr.get("fund_name", "?")
+                            fr["_category"] = cat.replace("_", " ").title()
+                            all_fund_results.append(fr)
+
+                    scatter_rows = []
+                    for r in all_fund_results:
+                        if "error" not in r:
+                            scatter_rows.append({
+                                "Fund": r["fund_name"][:30],
+                                "Category": r["_category"],
+                                "XIRR %": r["xirr_approx"],
+                                "Max Drawdown %": abs(r["max_drawdown_pct"]),
+                            })
+                    if scatter_rows:
+                        sdf = pd.DataFrame(scatter_rows)
+                        fig_scatter = px.scatter(sdf, x="Max Drawdown %", y="XIRR %",
+                            color="Category", hover_name="Fund", size_max=15,
+                            color_discrete_sequence=px.colors.qualitative.Set2)
+                        fig_scatter.update_traces(marker=dict(size=12))
+                        fig_scatter.update_layout(height=450, margin=dict(t=10, b=10, l=10, r=10))
+                        st.plotly_chart(fig_scatter, use_container_width=True)
+
+                    # Detailed table
+                    st.subheader("Detailed Results")
+                    if not comp_df.empty:
+                        st.dataframe(comp_df.sort_values("XIRR %", ascending=False),
+                                     use_container_width=True, hide_index=True)
+
+    # ================================================================
+    # MODE 4: Custom Portfolio Backtest
+    # ================================================================
+    elif bt_mode == "Custom Portfolio":
+        st.markdown("*Build a portfolio of multiple funds with allocation weights and backtest combined SIP*")
+
+        # Fund selector
+        sel_labels = st.multiselect("Select Funds for Portfolio",
+            [f["label"] for f in _all_funds], key="bt_port_funds",
+            default=[_all_funds[0]["label"], _all_funds[8]["label"], _all_funds[14]["label"]]
+                if len(_all_funds) > 14 else [_all_funds[0]["label"]])
+
+        sel_funds_port = [f for f in _all_funds if f["label"] in sel_labels]
+
+        if sel_funds_port:
+            st.markdown("**Set allocation weights (will be normalized to 100%):**")
+            allocations = {}
+            alloc_cols = st.columns(min(len(sel_funds_port), 4))
+            for i, f in enumerate(sel_funds_port):
+                col = alloc_cols[i % len(alloc_cols)]
+                w = col.number_input(f["name"][:25], value=100 // len(sel_funds_port),
+                    min_value=1, max_value=100, key=f"alloc_{f['code']}")
+                allocations[f["name"]] = w
+
+            port_period = st.selectbox("SIP Period", ["Max Available", "5 Years", "3 Years"],
+                                        key="bt_port_period")
+            port_period_map = {"Max Available": None, "5 Years": 5, "3 Years": 3}
+
+            if st.button("Run Portfolio Backtest", type="primary", key="bt_port_run"):
+                fund_navs = {}
+                with st.spinner("Fetching NAV data for selected funds..."):
+                    for f in sel_funds_port:
+                        nav_df = load_nav_for_fund(f["code"])
+                        if not nav_df.empty:
+                            fund_navs[f["name"]] = nav_df
+
+                if len(fund_navs) < 2:
+                    st.warning("Need NAV data for at least 2 funds.")
+                else:
+                    result = backtest_portfolio(fund_navs, allocations, bt_sip,
+                                                port_period_map[port_period])
+                    if "error" in result:
+                        st.warning(result["error"])
+                    else:
+                        m1, m2, m3, m4 = st.columns(4)
+                        m1.metric("Total Invested", f"Rs {result['total_invested']:,.0f}")
+                        m2.metric("Portfolio Value", f"Rs {result['final_value']:,.0f}")
+                        m3.metric("Portfolio XIRR", f"{result['portfolio_xirr']}%")
+                        m4.metric("Max Drawdown", f"{result['portfolio_max_drawdown']}%")
+
+                        st.divider()
+
+                        # Portfolio growth chart
+                        port_hist = result["portfolio_history"]
+                        fig_port = go.Figure()
+                        fig_port.add_trace(go.Scatter(x=port_hist["date"], y=port_hist["value"],
+                            name="Portfolio Value", line=dict(color="#1a73e8", width=2)))
+                        fig_port.add_trace(go.Scatter(x=port_hist["date"], y=port_hist["invested"],
+                            name="Invested", line=dict(color="#ccc", width=1.5, dash="dash")))
+                        fig_port.update_layout(title="Portfolio Growth", height=400,
+                            margin=dict(t=40, b=10, l=10, r=10), hovermode="x unified",
+                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+                        st.plotly_chart(fig_port, use_container_width=True)
+
+                        # Portfolio drawdown
+                        fig_pdd = go.Figure()
+                        fig_pdd.add_trace(go.Scatter(x=port_hist["date"], y=port_hist["drawdown"],
+                            fill="tozeroy", fillcolor="rgba(244, 67, 54, 0.15)",
+                            line=dict(color="#f44336", width=1), name="Drawdown %"))
+                        fig_pdd.update_layout(title="Portfolio Drawdown", height=250,
+                            margin=dict(t=40, b=10, l=10, r=10))
+                        st.plotly_chart(fig_pdd, use_container_width=True)
+
+                        # Per-fund contribution table
+                        st.subheader("Per-Fund Contribution")
+                        st.dataframe(result["fund_contributions"], use_container_width=True, hide_index=True)
+
+                        # Allocation pie
+                        contrib = result["fund_contributions"]
+                        fig_pie = go.Figure(data=[go.Pie(
+                            labels=contrib["Fund"], values=contrib["Value"],
+                            hole=0.4, textinfo="label+percent")])
+                        fig_pie.update_layout(title="Value Distribution", height=350,
+                            margin=dict(t=40, b=10, l=10, r=10))
+                        st.plotly_chart(fig_pie, use_container_width=True)
+        else:
+            st.info("Select funds above to build your portfolio.")
+
+    # ================================================================
+    # MODE 5: Analysis Tools
+    # ================================================================
+    elif bt_mode == "Analysis Tools":
+        st.markdown("*Advanced analysis: SIP timing, drawdown recovery, rolling returns, and risk-return mapping*")
+
+        analysis_type = st.selectbox("Analysis Type",
+            ["SIP Timing Analysis", "Drawdown Recovery", "Rolling Returns Heatmap", "Risk vs Return Map"],
+            key="bt_analysis_type")
+
+        # ── SIP Timing ──
+        if analysis_type == "SIP Timing Analysis":
+            st.markdown("*Which month was the best/worst to start SIP? Shows XIRR for every possible start month.*")
+            sel_label = st.selectbox("Select Fund", [f["label"] for f in _all_funds], key="bt_timing_fund")
+            sel_f = next(f for f in _all_funds if f["label"] == sel_label)
+
+            if st.button("Analyze SIP Timing", type="primary", key="bt_timing_run"):
+                with st.spinner("Fetching NAV and computing..."):
+                    nav_df = load_nav_for_fund(sel_f["code"])
+
+                if nav_df.empty:
+                    st.error("Could not fetch NAV data.")
+                else:
+                    timing = compute_sip_timing_analysis(nav_df, bt_sip)
+                    if timing.empty:
+                        st.warning("Not enough history for timing analysis (need 1+ year).")
+                    else:
+                        best = timing.loc[timing["xirr_pct"].idxmax()]
+                        worst = timing.loc[timing["xirr_pct"].idxmin()]
+
+                        b1, b2 = st.columns(2)
+                        b1.metric("Best Start", f"{best['start_date'].strftime('%b %Y')}",
+                                  f"XIRR: {best['xirr_pct']}%")
+                        b2.metric("Worst Start", f"{worst['start_date'].strftime('%b %Y')}",
+                                  f"XIRR: {worst['xirr_pct']}%")
+
+                        # XIRR by start date
+                        fig_timing = go.Figure()
+                        colors_t = ["#00c853" if v > 0 else "#f44336" for v in timing["xirr_pct"]]
+                        fig_timing.add_trace(go.Bar(x=timing["start_date"], y=timing["xirr_pct"],
+                            marker_color=colors_t, name="XIRR %"))
+                        fig_timing.add_hline(y=0, line_color="gray")
+                        fig_timing.update_layout(title="SIP XIRR by Start Month",
+                            height=400, margin=dict(t=40, b=10, l=10, r=10),
+                            xaxis_title="SIP Start Month", yaxis_title="XIRR %")
+                        st.plotly_chart(fig_timing, use_container_width=True)
+
+                        # Takeaway
+                        avg_xirr = timing["xirr_pct"].mean()
+                        positive_pct = (timing["xirr_pct"] > 0).mean() * 100
+                        st.info(
+                            f"**Key Insight:** Starting SIP at *any* month in this fund's history produced "
+                            f"positive returns **{positive_pct:.0f}%** of the time. "
+                            f"Average XIRR across all start months: **{avg_xirr:.1f}%**. "
+                            f"This shows SIP timing matters less than consistency."
+                        )
+
+        # ── Drawdown Recovery ──
+        elif analysis_type == "Drawdown Recovery":
+            st.markdown("*How long did each fund take to recover from major drawdowns (>5%)?*")
+            sel_label = st.selectbox("Select Fund", [f["label"] for f in _all_funds], key="bt_dd_fund")
+            sel_f = next(f for f in _all_funds if f["label"] == sel_label)
+
+            if st.button("Analyze Drawdowns", type="primary", key="bt_dd_run"):
+                with st.spinner("Fetching NAV data..."):
+                    nav_df = load_nav_for_fund(sel_f["code"])
+
+                if nav_df.empty:
+                    st.error("Could not fetch NAV data.")
+                else:
+                    events = compute_drawdown_recovery(nav_df, sel_f["name"])
+
+                    if not events:
+                        st.info("No major drawdowns (>5%) found in this fund's history.")
+                    else:
+                        # Drawdown events table
+                        dd_rows = []
+                        for ev in events:
+                            dd_rows.append({
+                                "Drawdown Start": ev["start"].strftime("%b %Y") if ev["start"] else "N/A",
+                                "Trough": ev["trough"].strftime("%b %Y") if ev["trough"] else "N/A",
+                                "Recovery": ev["recovery"].strftime("%b %Y") if ev["recovery"] else "Ongoing",
+                                "Max Drawdown": f"{ev['max_drawdown']}%",
+                                "Recovery Time": f"{ev['recovery_months']} months" if ev["recovery_months"] else "Not recovered",
+                            })
+                        st.dataframe(pd.DataFrame(dd_rows), use_container_width=True, hide_index=True)
+
+                        # Avg recovery time
+                        recovered = [e for e in events if e["recovery_months"] is not None]
+                        if recovered:
+                            avg_rec = np.mean([e["recovery_months"] for e in recovered])
+                            max_dd_ev = min(events, key=lambda e: e["max_drawdown"])
+                            st.info(
+                                f"**Average recovery time:** {avg_rec:.0f} months. "
+                                f"**Worst drawdown:** {max_dd_ev['max_drawdown']}% "
+                                f"(started {max_dd_ev['start'].strftime('%b %Y')})."
+                            )
+
+                        # Visual drawdown chart
+                        cummax = nav_df["nav"].cummax()
+                        dd_series = (nav_df["nav"] / cummax - 1) * 100
+                        fig_dd_hist = go.Figure()
+                        fig_dd_hist.add_trace(go.Scatter(x=dd_series.index, y=dd_series.values,
+                            fill="tozeroy", fillcolor="rgba(244, 67, 54, 0.15)",
+                            line=dict(color="#f44336", width=1), name="Drawdown %"))
+                        fig_dd_hist.add_hline(y=-5, line_dash="dot", line_color="orange",
+                            annotation_text="-5% threshold")
+                        fig_dd_hist.update_layout(title="Historical Drawdown", height=350,
+                            margin=dict(t=40, b=10, l=10, r=10))
+                        st.plotly_chart(fig_dd_hist, use_container_width=True)
+
+        # ── Rolling Returns Heatmap ──
+        elif analysis_type == "Rolling Returns Heatmap":
+            st.markdown("*Rolling 1-year returns for multiple funds side-by-side*")
+
+            sel_cat = st.selectbox("Select Category",
+                list(config.FUND_UNIVERSE.keys()),
+                format_func=lambda x: x.replace("_", " ").title(), key="bt_roll_cat")
+
+            if st.button("Generate Heatmap", type="primary", key="bt_roll_run"):
+                nav_data = {}
+                funds_in_cat = config.FUND_UNIVERSE[sel_cat]
+                with st.spinner(f"Fetching NAV data for {len(funds_in_cat)} funds..."):
+                    for f in funds_in_cat:
+                        nav_df = load_nav_for_fund(f["code"])
+                        if not nav_df.empty:
+                            nav_data[f["name"][:30]] = nav_df
+
+                if not nav_data:
+                    st.error("Could not fetch NAV data.")
+                else:
+                    rolling_df = compute_rolling_returns_matrix(nav_data, window_months=12)
+                    if rolling_df.empty:
+                        st.warning("Not enough history for rolling returns.")
+                    else:
+                        # Heatmap
+                        fig_heat = go.Figure(data=go.Heatmap(
+                            z=rolling_df.T.values,
+                            x=rolling_df.index,
+                            y=rolling_df.columns,
+                            colorscale=[[0, "#f44336"], [0.5, "#fff9c4"], [1, "#4caf50"]],
+                            zmid=0,
+                            text=np.round(rolling_df.T.values, 1),
+                            texttemplate="%{text}%",
+                            textfont={"size": 9},
+                            colorbar_title="Return %",
+                        ))
+                        fig_heat.update_layout(
+                            title=f"Rolling 1-Year Returns — {sel_cat.replace('_',' ').title()}",
+                            height=max(350, len(nav_data) * 60),
+                            margin=dict(t=40, b=10, l=10, r=10))
+                        st.plotly_chart(fig_heat, use_container_width=True)
+
+                        # Stats
+                        st.subheader("Rolling Return Statistics")
+                        stats_rows = []
+                        for col in rolling_df.columns:
+                            s = rolling_df[col].dropna()
+                            stats_rows.append({
+                                "Fund": col,
+                                "Avg 1Y Return %": round(s.mean(), 1),
+                                "Median %": round(s.median(), 1),
+                                "Best %": round(s.max(), 1),
+                                "Worst %": round(s.min(), 1),
+                                "% Positive": round((s > 0).mean() * 100, 0),
+                            })
+                        st.dataframe(pd.DataFrame(stats_rows), use_container_width=True, hide_index=True)
+
+        # ── Risk vs Return Map ──
+        elif analysis_type == "Risk vs Return Map":
+            st.markdown("*All funds plotted on a risk-return chart — ideal funds are top-left (high return, low risk)*")
+
+            map_period = st.selectbox("Period", ["Max Available", "5 Years", "3 Years"], key="bt_rr_period")
+            rr_period_map = {"Max Available": None, "5 Years": 5, "3 Years": 3}
+
+            if st.button("Generate Risk-Return Map", type="primary", key="bt_rr_run"):
+                all_results = []
+                total_f = sum(len(v) for v in config.FUND_UNIVERSE.values())
+                progress = st.progress(0, text="Backtesting all funds...")
+                done = 0
+
+                for cat, funds in config.FUND_UNIVERSE.items():
+                    for f in funds:
+                        nav_df = load_nav_for_fund(f["code"])
+                        if not nav_df.empty:
+                            r = backtest_fund_sip(nav_df, bt_sip, rr_period_map[map_period])
+                            if "error" not in r:
+                                r["fund_name"] = f["name"]
+                                r["_category"] = cat.replace("_", " ").title()
+                                all_results.append(r)
+                        done += 1
+                        progress.progress(done / total_f, text=f"Processing {f['name'][:25]}...")
+
+                progress.empty()
+
+                if not all_results:
+                    st.error("Could not compute results for any fund.")
+                else:
+                    scatter_rows = []
+                    for r in all_results:
+                        scatter_rows.append({
+                            "Fund": r["fund_name"][:30],
+                            "Category": r["_category"],
+                            "XIRR %": r["xirr_approx"],
+                            "Max Drawdown %": abs(r["max_drawdown_pct"]),
+                        })
+                    sdf = pd.DataFrame(scatter_rows)
+
+                    fig_rr = px.scatter(sdf, x="Max Drawdown %", y="XIRR %",
+                        color="Category", hover_name="Fund",
+                        color_discrete_sequence=px.colors.qualitative.Set2)
+                    fig_rr.update_traces(marker=dict(size=14))
+                    fig_rr.update_layout(
+                        title="Risk vs Return — All Funds",
+                        height=550, margin=dict(t=40, b=10, l=10, r=10),
+                        xaxis_title="Risk (Max Drawdown %)",
+                        yaxis_title="Return (XIRR %)")
+                    # Quadrant lines at medians
+                    med_x = sdf["Max Drawdown %"].median()
+                    med_y = sdf["XIRR %"].median()
+                    fig_rr.add_hline(y=med_y, line_dash="dot", line_color="gray", opacity=0.4)
+                    fig_rr.add_vline(x=med_x, line_dash="dot", line_color="gray", opacity=0.4)
+                    st.plotly_chart(fig_rr, use_container_width=True)
+
+                    st.caption("Top-left quadrant = best risk-adjusted funds (high return, low drawdown)")
+
+                    # Table
+                    st.dataframe(sdf.sort_values("XIRR %", ascending=False),
+                                 use_container_width=True, hide_index=True)
 
 # Footer
 st.divider()
