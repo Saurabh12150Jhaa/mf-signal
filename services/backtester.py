@@ -6,6 +6,8 @@ Period: Uses available Nifty history from Yahoo Finance.
 """
 
 import logging
+import time
+import random
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -21,11 +23,26 @@ logger = logging.getLogger(__name__)
 
 def fetch_nifty_long_history() -> pd.DataFrame:
     """Fetch longest available Nifty history (with retry for rate limits)."""
-    from services.market_data import _yf_fetch_with_retry
-    df = _yf_fetch_with_retry(config.NIFTY_TICKER, period="max")
-    if df.empty:
-        raise RuntimeError("Failed to fetch Nifty history after retries")
-    return df
+    max_retries = 4
+    base_delay = 2.0
+    for attempt in range(max_retries):
+        try:
+            ticker = yf.Ticker(config.NIFTY_TICKER)
+            df = ticker.history(period="max", auto_adjust=True)
+            if df.empty:
+                raise RuntimeError("Empty response from Yahoo Finance")
+            df.index = df.index.tz_localize(None)
+            return df
+        except Exception as e:
+            delay = base_delay * (2 ** attempt) + random.uniform(0, 1)
+            if attempt < max_retries - 1:
+                logger.warning(
+                    f"Backtest fetch attempt {attempt+1}/{max_retries} failed "
+                    f"({type(e).__name__}), retrying in {delay:.1f}s..."
+                )
+                time.sleep(delay)
+            else:
+                raise RuntimeError(f"Failed to fetch Nifty history after {max_retries} retries: {e}")
 
 
 def approximate_pe_history(nifty_df: pd.DataFrame) -> pd.Series:
