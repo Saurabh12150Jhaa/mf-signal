@@ -645,14 +645,17 @@ with tab_entry:
                             f"**Best Category for Entry:** {summary['best_category']}")
                 st.divider()
 
-                # Entry signal color map
+                # Entry signal color map (includes debt-specific signals)
                 signal_colors = {
                     "STRONG BUY": "#00c853", "BUY": "#4caf50",
-                    "WAIT": "#ff9800", "AVOID": "#f44336", "NO DATA": "#999",
+                    "WAIT": "#ff9800", "AVOID": "#f44336",
+                    "PARK HERE": "#1a73e8", "GOOD ENTRY": "#4caf50",
+                    "REVIEW": "#ff9800", "NO DATA": "#999",
                 }
 
-                # Group by signal
-                for signal_label in ["STRONG BUY", "BUY", "WAIT", "AVOID"]:
+                # Group by signal (equity signals first, then debt signals)
+                for signal_label in ["STRONG BUY", "BUY", "PARK HERE", "GOOD ENTRY",
+                                     "WAIT", "REVIEW", "AVOID"]:
                     group = [r for r in results if r.entry_signal == signal_label]
                     if not group:
                         continue
@@ -775,8 +778,11 @@ with tab_entry:
             else:
                 # Signal banner
                 signal_colors = {"STRONG BUY": "#00c853", "BUY": "#4caf50",
-                                 "WAIT": "#ff9800", "AVOID": "#f44336"}
+                                 "WAIT": "#ff9800", "AVOID": "#f44336",
+                                 "PARK HERE": "#1a73e8", "GOOD ENTRY": "#4caf50",
+                                 "REVIEW": "#ff9800"}
                 color = signal_colors.get(r.entry_signal, "#666")
+                is_debt = sel_fund["category"] in ("debt_short",)
 
                 st.markdown(
                     f'<div style="background:{color}15; border:2px solid {color}; '
@@ -812,10 +818,14 @@ with tab_entry:
                 score_col1, score_col2 = st.columns([1, 1])
 
                 with score_col1:
-                    # Radar chart
+                    # Radar chart — labels differ for debt vs equity
+                    if is_debt:
+                        radar_labels = ["Yield (35%)", "Credit (40%)", "Trend (25%)", "Yield (35%)"]
+                    else:
+                        radar_labels = ["Valuation (40%)", "Momentum (30%)", "Trend (30%)", "Valuation (40%)"]
                     fig_radar = go.Figure(data=go.Scatterpolar(
                         r=[r.valuation_score, r.momentum_score, r.trend_score, r.valuation_score],
-                        theta=["Valuation (40%)", "Momentum (30%)", "Trend (30%)", "Valuation (40%)"],
+                        theta=radar_labels,
                         fill="toself",
                         fillcolor=f"rgba({int(color[1:3],16)},{int(color[3:5],16)},{int(color[5:7],16)},0.18)",
                         line=dict(color=color, width=2),
@@ -827,14 +837,25 @@ with tab_entry:
 
                 with score_col2:
                     st.markdown("**Sub-Score Details:**")
-                    for label, score, desc in [
-                        ("Valuation", r.valuation_score,
-                         f"NAV is {r.pct_vs_200dma:+.1f}% vs 200-DMA, {r.drawdown_from_52w_high:+.1f}% from peak"),
-                        ("Momentum", r.momentum_score,
-                         f"1M: {r.return_1m:+.1f}%, 3M: {r.return_3m:+.1f}% (contrarian: dips score higher)"),
-                        ("Trend", r.trend_score,
-                         f"1Y: {r.return_1y:+.1f}%, Peer rank: {r.relative_strength_vs_peers:.0f}th pctl"),
-                    ]:
+                    if is_debt:
+                        sub_scores = [
+                            ("Yield Consistency", r.valuation_score,
+                             f"Annualized yield stable across 1M/3M/6M/1Y windows"),
+                            ("Credit Quality", r.momentum_score,
+                             f"Based on worst daily/weekly losses — proxy for credit events"),
+                            ("Trend", r.trend_score,
+                             f"1Y: {r.return_1y:+.1f}%, Peer rank: {r.relative_strength_vs_peers:.0f}th pctl"),
+                        ]
+                    else:
+                        sub_scores = [
+                            ("Valuation", r.valuation_score,
+                             f"NAV is {r.pct_vs_200dma:+.1f}% vs 200-DMA, {r.drawdown_from_52w_high:+.1f}% from peak"),
+                            ("Momentum", r.momentum_score,
+                             f"1M: {r.return_1m:+.1f}%, 3M: {r.return_3m:+.1f}% (contrarian: dips score higher)"),
+                            ("Trend", r.trend_score,
+                             f"1Y: {r.return_1y:+.1f}%, Peer rank: {r.relative_strength_vs_peers:.0f}th pctl"),
+                        ]
+                    for label, score, desc in sub_scores:
                         bar_color = "#00c853" if score >= 60 else ("#ff9800" if score >= 40 else "#f44336")
                         st.markdown(
                             f'<div style="margin:8px 0;">'
@@ -877,7 +898,25 @@ with tab_entry:
 
                 # Action recommendation
                 st.subheader("What Should You Do?")
-                if r.entry_signal == "STRONG BUY":
+                if r.entry_signal == "PARK HERE":
+                    st.info(
+                        "**PARK HERE** — This debt fund is delivering consistent yields with excellent "
+                        "credit stability. Safe for parking surplus cash, emergency funds, or as the "
+                        "debt portion of your portfolio. Entry timing doesn't matter much for quality "
+                        "short-term debt funds — start anytime."
+                    )
+                elif r.entry_signal == "GOOD ENTRY":
+                    st.info(
+                        "**GOOD ENTRY** — Decent debt fund for parking money. Yields are acceptable "
+                        "and credit quality looks fine. Can use for short-term goals or as portfolio ballast."
+                    )
+                elif r.entry_signal == "REVIEW":
+                    st.warning(
+                        "**REVIEW** — Something needs attention. Check for possible credit quality "
+                        "concerns, declining yields, or peer underperformance. Consider switching to "
+                        "a better-rated debt fund in the same category."
+                    )
+                elif r.entry_signal == "STRONG BUY":
                     st.success(
                         "**STRONG BUY** — This fund is at an attractive entry point. "
                         "Consider starting or boosting your SIP, or deploying lump sum if available. "

@@ -134,8 +134,11 @@ def generate_fund_signals(scored_df: pd.DataFrame,
                 sig.reason = f"Below average (Score: {score:.0f}). Consider switching if persists."
                 sig.allocation_pct = target_pct * 0.10
 
-            # SIP action mirrors regime but adjusted for fund quality
-            if sig.signal in ("STRONG ENTER", "ENTER"):
+            # SIP action: debt funds use INVERSE logic (park more in debt
+            # when equity is expensive), equity funds follow regime multiplier
+            if category in ("debt_short",):
+                sig.sip_action = _debt_sip_action(sig.signal, regime)
+            elif sig.signal in ("STRONG ENTER", "ENTER"):
                 sig.sip_action = regime.sip_action
             elif sig.signal == "HOLD":
                 sig.sip_action = "NORMAL SIP" if regime.sip_multiplier >= 1.0 else "REDUCE SIP"
@@ -166,6 +169,40 @@ def _get_category_target_pct(category: str, regime: MarketRegime) -> float:
     elif category == "debt_short":
         return regime.debt_pct * 0.50  # Half of debt in short-term
     return 10.0
+
+
+def _debt_sip_action(fund_signal: str, regime: MarketRegime) -> str:
+    """
+    Determine SIP action for debt funds — INVERSE of equity logic.
+
+    When equity markets are expensive (high PE), investors should park MORE
+    in debt (increase debt SIP). When equity is cheap (low PE), deploy
+    capital to equity instead (reduce debt SIP to redeploy).
+
+    Debt fund quality (ENTER/HOLD/EXIT) still matters: a poor-quality debt
+    fund gets EXIT regardless.
+    """
+    if fund_signal == "EXIT":
+        return "STOP SIP (EXIT)"
+
+    # Inverse mapping: low equity multiplier (expensive market) -> high debt SIP
+    m = regime.sip_multiplier
+    if m <= 0.50:
+        debt_action = "BOOST SIP"       # Equity bubble → max park in debt
+    elif m <= 0.75:
+        debt_action = "INCREASE SIP"    # Equity expensive → increase debt parking
+    elif m <= 1.25:
+        debt_action = "NORMAL SIP"      # Fair value → normal debt allocation
+    elif m <= 1.75:
+        debt_action = "REDUCE SIP"      # Equity cheap → deploy to equity instead
+    else:
+        debt_action = "MINIMAL SIP"     # Deep value / crisis → all-in on equity
+
+    # If fund quality is HOLD (not great), cap at NORMAL SIP
+    if fund_signal == "HOLD" and debt_action in ("BOOST SIP", "INCREASE SIP"):
+        debt_action = "NORMAL SIP"
+
+    return debt_action
 
 
 def get_top_picks(signals: list[FundSignal], n: int = 3) -> dict[str, list[FundSignal]]:

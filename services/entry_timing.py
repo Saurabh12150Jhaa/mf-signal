@@ -102,6 +102,10 @@ def analyze_entry_timing(nav_df: pd.DataFrame, fund_name: str = "",
     result.current_nav = round(current_nav, 2)
     result.nav_date = nav_df.index[-1].strftime("%Y-%m-%d")
 
+    # Debt funds need completely different analysis — equity TA is meaningless
+    if category in ("debt_short",):
+        return _analyze_debt_entry(result, nav_df, peer_returns_1y)
+
     # ── Moving Averages ──
     if len(nav_df) >= 50:
         result.dma_50 = round(nav_df["nav"].rolling(50).mean().iloc[-1], 2)
@@ -334,3 +338,202 @@ def _best_category(results: list) -> str:
         return ""
     best = max(cat_scores.items(), key=lambda x: np.mean(x[1]))
     return best[0].replace("_", " ").title()
+
+
+# ---------------------------------------------------------------------------
+# Debt-specific entry timing analysis
+# ---------------------------------------------------------------------------
+
+def _analyze_debt_entry(result: EntryTimingResult, nav_df: pd.DataFrame,
+                         peer_returns_1y=None) -> EntryTimingResult:
+    """
+    Entry timing for debt/short-duration funds.
+
+    Debt funds have near-linear NAV growth, so equity-style TA (200-DMA,
+    drawdown from peak, momentum reversals) is meaningless. Instead we
+    evaluate:
+
+    1. Yield consistency — how stable are rolling returns?
+    2. Credit quality proxy — any significant NAV drops (credit events)?
+    3. Current yield attractiveness — recent annualized yield vs history
+    4. Peer comparison — is this fund better than its category peers?
+
+    For well-managed short-term debt funds, entry timing barely matters —
+    the real question is "which fund", not "when to enter". Signals:
+      PARK HERE (score >= 60): Fund is delivering well, consistent, safe
+      GOOD ENTRY (score >= 45): Decent, can park money
+      REVIEW (score < 45): Potential credit/quality concerns
+    """
+    current_nav = result.current_nav
+
+    # ── Basic returns ──
+    def _pct_return(days):
+        if len(nav_df) > days:
+            old = nav_df["nav"].iloc[-days]
+            return round((current_nav / old - 1) * 100, 2) if old > 0 else 0.0
+        return 0.0
+
+    result.return_1m = _pct_return(21)
+    result.return_3m = _pct_return(63)
+    result.return_6m = _pct_return(126)
+    result.return_1y = _pct_return(252)
+
+    # ── 52-week range (informational, not scored like equity) ──
+    if len(nav_df) >= 252:
+        recent_252 = nav_df["nav"].iloc[-252:]
+        result.high_52w = round(recent_252.max(), 2)
+        result.low_52w = round(recent_252.min(), 2)
+        result.drawdown_from_52w_high = round(
+            (current_nav / result.high_52w - 1) * 100, 2
+        )
+
+    # ── Moving averages (informational only) ──
+    if len(nav_df) >= 50:
+        result.dma_50 = round(nav_df["nav"].rolling(50).mean().iloc[-1], 2)
+        result.pct_vs_50dma = round((current_nav / result.dma_50 - 1) * 100, 2)
+    if len(nav_df) >= 200:
+        result.dma_200 = round(nav_df["nav"].rolling(200).mean().iloc[-1], 2)
+        result.pct_vs_200dma = round((current_nav / result.dma_200 - 1) * 100, 2)
+
+    # ── Peer relative strength ──
+    if peer_returns_1y is not None and not peer_returns_1y.empty and result.return_1y != 0:
+        rank = (peer_returns_1y < result.return_1y).sum() / len(peer_returns_1y) * 100
+        result.relative_strength_vs_peers = round(rank, 1)
+
+    # ══════════════════════════════════════════════════════════════
+    # DEBT-SPECIFIC SCORING
+    # ══════════════════════════════════════════════════════════════
+
+    # 1. Yield Consistency Score (0-100)
+    #    Compare annualized yield across different windows.
+    #    If 1M, 3M, 6M yields are all close to 1Y yield → very consistent.
+    yield_score = 50.0
+    ann_yields = {}
+    if result.return_1m != 0:
+        ann_yields["1m"] = result.return_1m * 12
+    if result.return_3m != 0:
+        ann_yields["3m"] = result.return_3m * 4
+    if result.return_6m != 0:
+        ann_yields["6m"] = result.return_6m * 2
+    if result.return_1y != 0:
+        ann_yields["1y"] = result.return_1y
+
+    if len(ann_yields) >= 3:
+        values = list(ann_yields.values())
+        mean_yield = np.mean(values)
+        spread = max(values) - min(values)
+        # Tight spread = consistent. Debt funds should have < 2% spread.
+        if spread < 1.0:
+            yield_score = 85
+        elif spread < 2.0:
+            yield_score = 70
+        elif spread < 3.0:
+            yield_score = 55
+        elif spread < 5.0:
+            yield_score = 35
+        else:
+            yield_score = 20  # High spread = volatile/unreliable
+
+        # Bonus for decent absolute yield
+        if mean_yield > 7.5:
+            yield_score = min(100, yield_score + 10)
+        elif mean_yield > 6.0:
+            yield_score = min(100, yield_score + 5)
+        elif mean_yield < 4.0:
+            yield_score = max(0, yield_score - 10)
+
+    result.valuation_score = max(0, min(100, yield_score))
+
+    # 2. Credit Quality Score (0-100)
+    #    For debt funds, ANY significant NAV drop is a red flag (credit event).
+    #    Max daily drawdown in last 1Y and max rolling 1-week loss.
+    credit_score = 70.0  # Assume good quality by default
+
+    if len(nav_df) >= 252:
+        daily_returns = nav_df["nav"].pct_change().iloc[-252:]
+        worst_day = daily_returns.min() * 100 if not daily_returns.empty else 0
+        weekly_returns = nav_df["nav"].pct_change(5).iloc[-252:]
+        worst_week = weekly_returns.min() * 100 if not weekly_returns.empty else 0
+
+        # Any single-day loss > 0.5% in a short-term debt fund is a concern
+        if worst_day < -1.0:
+            credit_score = 15   # Major credit event
+            result.reasons.append(f"WARNING: worst single-day loss of {worst_day:.2f}% in past year — possible credit event")
+        elif worst_day < -0.5:
+            credit_score = 35
+            result.reasons.append(f"Caution: worst single-day loss of {worst_day:.2f}% — above normal for debt")
+        elif worst_day < -0.2:
+            credit_score = 55
+        else:
+            credit_score = 80  # Very stable
+            result.reasons.append("Excellent credit stability — no significant daily losses")
+
+        # Additional penalty for bad weeks
+        if worst_week < -1.0:
+            credit_score = max(10, credit_score - 20)
+
+    result.momentum_score = max(0, min(100, credit_score))
+
+    # 3. Trend Score (0-100)
+    #    For debt: is yield improving, stable, or declining?
+    #    Also consider peer ranking.
+    trend_score = 50.0
+
+    # Compare recent yield vs longer-term yield
+    if result.return_3m != 0 and result.return_1y != 0:
+        recent_ann = result.return_3m * 4
+        long_ann = result.return_1y
+        if recent_ann > long_ann + 0.5:
+            trend_score += 15  # Yield improving
+            result.reasons.append(f"Yield improving: recent {recent_ann:.1f}% ann. vs 1Y {long_ann:.1f}%")
+        elif recent_ann < long_ann - 1.0:
+            trend_score -= 10  # Yield declining
+            result.reasons.append(f"Yield declining: recent {recent_ann:.1f}% ann. vs 1Y {long_ann:.1f}%")
+        else:
+            result.reasons.append(f"Yield stable at ~{long_ann:.1f}% annualized")
+
+    if result.relative_strength_vs_peers > 60:
+        trend_score += 15
+        result.reasons.append("Outperforming peers in category")
+    elif result.relative_strength_vs_peers < 40 and result.relative_strength_vs_peers > 0:
+        trend_score -= 10
+        result.reasons.append("Underperforming peers — consider alternatives")
+
+    # Absolute 1Y return check for debt
+    if result.return_1y > 7.5:
+        trend_score += 10
+    elif result.return_1y > 6.0:
+        trend_score += 5
+    elif result.return_1y < 4.0 and result.return_1y != 0:
+        trend_score -= 15
+
+    result.trend_score = max(0, min(100, trend_score))
+
+    # ── Composite Entry Score ──
+    # For debt: Credit quality matters most (40%), then yield (35%), then trend (25%)
+    result.entry_score = round(
+        result.momentum_score * 0.40 +   # credit quality
+        result.valuation_score * 0.35 +   # yield consistency
+        result.trend_score * 0.25,        # trend/peer strength
+        1
+    )
+
+    # ── Entry Signal (debt-specific labels) ──
+    if result.entry_score >= 60:
+        result.entry_signal = "PARK HERE"
+    elif result.entry_score >= 45:
+        result.entry_signal = "GOOD ENTRY"
+    else:
+        result.entry_signal = "REVIEW"
+
+    # Add context for debt
+    if not result.reasons:
+        result.reasons.append("Short-term debt fund — entry timing matters less than fund quality")
+
+    result.reasons.append(
+        f"Debt scoring: Credit Quality={result.momentum_score:.0f}, "
+        f"Yield Consistency={result.valuation_score:.0f}, "
+        f"Trend={result.trend_score:.0f}"
+    )
+
+    return result
