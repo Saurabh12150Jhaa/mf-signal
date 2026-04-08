@@ -34,7 +34,15 @@ from services.signal_generator import (
     FundSignal,
 )
 from services.data_verifier import run_full_verification, VerifyReport
+from services.backtester import (
+    fetch_nifty_long_history,
+    approximate_pe_history,
+    get_pe_zone,
+    get_sip_multiplier_simple,
+)
 import config
+
+_APP_VERSION = "2.1"  # bump on each deploy to verify Streamlit Cloud picks it up
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -818,13 +826,6 @@ with tab_backtest:
     if st.button("Run Backtest", type="primary"):
         try:
             with st.spinner("Running historical backtest (2008-2026)..."):
-                from services.backtester import (
-                    fetch_nifty_long_history,
-                    approximate_pe_history,
-                    get_pe_zone,
-                    get_sip_multiplier_simple,
-                )
-
                 nifty_df = fetch_nifty_long_history()
                 pe_series = approximate_pe_history(nifty_df)
 
@@ -977,9 +978,9 @@ with tab_backtest:
 # Footer
 st.divider()
 st.markdown(
-    '<p style="text-align:center; color:#999; font-size:0.8rem;">'
-    'MF-SIGNAL | Data: Yahoo Finance + MFAPI | '
-    'Not SEBI-registered investment advice. Consult a qualified financial advisor.'
-    '</p>',
+    f'<p style="text-align:center; color:#999; font-size:0.8rem;">'
+    f'MF-SIGNAL v{_APP_VERSION} | Data: Yahoo Finance + MFAPI | '
+    f'Not SEBI-registered investment advice. Consult a qualified financial advisor.'
+    f'</p>',
     unsafe_allow_html=True
 )
